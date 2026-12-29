@@ -1,0 +1,32 @@
+# Unmodified main. The negative controls must still diagnose the indirect load.
+# INDIRECT: Unsafe indirect dependence.
+# INDIRECT: loop not vectorized
+# SCALAR: define void @
+# SCALAR-NOT: vector.body
+# SCALAR-NOT: <{{[0-9]+}} x
+# SCALAR: ret void
+
+# Only the hand-expanded PHI passed directly to LV is the positive control.
+# SAFE: Memory dependences are safe{{$}}
+# SAFE: Run-time memory checks:
+# SAFE-NEXT: Grouped accesses:
+# SAFE: phi i64
+# SAFE: phi i64
+# SAFE: vectorized loop (vectorization width: 4, interleaved count: 4)
+
+# PHI-LABEL: define void @value_phi(
+# PHI: vector.body:
+# PHI: [[OLD:%[^ ]+]] = load <4 x i64>, ptr [[OUT:%[^,]+]],
+# PHI: [[VALUE:%[^ ]+]] = call <4 x i64> @llvm.masked.load.{{.*}}<4 x i64> [[OLD]])
+# PHI: store <4 x i64> [[VALUE]], ptr [[OUT]],
+# PHI: br i1 {{.*}}, label %vector.body,
+# PHI: select i1 {{.*}}, ptr {{.*}}, ptr
+# PHI: store i64
+
+# ASM-LABEL: value_phi:
+# ASM: %vector.body
+# ASM: vpmaskmovq
+# ASM: vblendvpd
+# ASM: vmovupd{{[ \t]+}}%ymm{{[0-9]+}},
+# ASM: cmoveq
+# ASM: retq

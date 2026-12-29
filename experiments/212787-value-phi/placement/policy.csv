@@ -1,0 +1,21 @@
+case,plain,probe,masked_legal,uses,expanded,alias_check,masked_load,gather
+normal,legality,4x4,1,1,1,0,1,0
+noalias_removed,legality,4x4,1,1,1,1,1,0
+multi_use,legality,4x2,1,2,1,0,1,0
+reverse,legality,4x4,1,1,1,0,1,0
+stride2,legality,cost,1,1,1,0,0,0
+stride2_avx512,legality,4x1,1,1,1,0,0,1
+both_accessed,legality,2x1,0,1,1,0,0,0
+dependence,legality,legality,1,1,1,0,0,0
+normal_sse,legality,cost,0,1,1,0,0,0
+i32,legality,8x4,1,1,1,0,1,0
+i16,legality,cost,0,1,1,0,0,0
+i16_avx512,legality,16x4,1,1,1,0,1,0
+n4,no LV loop,no LV loop,1,1,1,0,0,0
+n4_keep,legality,4x1,1,1,1,0,1,0
+n8_keep,legality,4x1,1,1,1,0,1,0
+disabled,hints,hints,1,1,1,0,0,0
+volatile,legality,legality,-,-,0,0,0,0
+atomic,legality,legality,-,-,0,0,0,0
+neon,legality,cost,0,1,1,0,0,0
+sve,legality,vscale x 16x1,1,1,1,0,1,0

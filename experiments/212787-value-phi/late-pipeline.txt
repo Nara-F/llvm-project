@@ -1,0 +1,1 @@
+function(loop-simplify,lcssa,loop-rotate,print<access-info>,loop-vectorize,instcombine,simplifycfg,instcombine)

@@ -15,7 +15,8 @@ printf 'Output: %s\n' "$out"
 trap 'echo "Failed. See logs in $out" >&2' ERR
 {
   echo "target CPU: $cpu"
-  git -C "$here" rev-parse HEAD 2>/dev/null || true
+  printf 'Fixture revision: '
+  git -C "$here" rev-parse HEAD 2>/dev/null || echo unknown
   "$bin/opt" --version
 } > "$out/versions.txt"
 remarks=(-pass-remarks=loop-vectorize -pass-remarks-missed=loop-vectorize
@@ -28,7 +29,7 @@ run_opt() {
 }
 run_opt "$here/value-phi.ll" fold-1 'function(instcombine)'
 run_opt "$here/value-phi.ll" fold-2 'function(instcombine,simplifycfg)'
-late='function(loop-simplify,lcssa,loop-rotate,print<access-info>,loop-vectorize,instcombine,simplifycfg,instcombine)'
+late=$(tr -d '\r\n' < "$here/late-pipeline.txt")
 for shape in select value-phi; do
   run_opt "$here/$shape.ll" "$shape-late" "$late" "${remarks[@]}"
   run_opt "$here/$shape.ll" "$shape-O3" 'default<O3>' "${remarks[@]}"
@@ -40,7 +41,7 @@ if [[ -x "$bin/clang" ]]; then
   "${front[@]}" -Rpass=loop-vectorize -Rpass-analysis=loop-vectorize -Rpass-missed=loop-vectorize \
     -mllvm -print-before=loop-vectorize "$here/repro.cpp" -o "$out/clang-O3.ll" 2>"$out/clang-O3.log"
 else
-  echo 'clang missing. Skipping C++ frontend checks.' >&2
+  echo "No clang in $bin. Skipping same-toolchain Clang checks." >&2
 fi
 # A future plugin should register a vectorizer-start callback in default<O3>.
 if [[ -n ${PLUGIN:-} ]]; then

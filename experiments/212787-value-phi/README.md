@@ -1,10 +1,18 @@
 # 路线 C · 让 Loop Vectorizer 在合适的阶段看到值 PHI
 
-目标是让 [LLVM #212787](https://github.com/llvm/llvm-project/issues/212787) 的条件自赋值在普通 `-O3` 下生成可执行、划算的向量主循环，同时保留高效的标量尾部。这个目录提供实验计划、输入和采集脚本。插件和上游补丁尚未实现。
+目标是让 [LLVM #212787](https://github.com/llvm/llvm-project/issues/212787) 的条件自赋值在普通 `-O3` 下生成可执行的向量主循环。[插入位置和成本模型实验](placement/README.md) 使用限定样例的插件。当前原型直接在 [processLoop](../../llvm/lib/Transforms/Vectorize/LoopVectorize.cpp#L7515) 中展开，运行时不加载插件。
 
-基线为 [llvm-project 2d8fc583](https://github.com/llvm/llvm-project/commit/2d8fc583b7bb9e055b4f5d67456cf7981b1db22f)。本路线来自 [#214216](https://github.com/llvm/llvm-project/pull/214216) 的讨论，原补丁研究 LAA 分叉依赖，这里独立验证变换时机。实验目录留在 fork，提交上游时单独挑选实现和 lit 测试。
+回归基线固定为 [#214216](https://github.com/llvm/llvm-project/pull/214216) 分叉前的 [main 25d130fc7eff](https://github.com/llvm/llvm-project/commit/25d130fc7efffd4d6b87ad9ab5193ce10cf37edb)。见 [基线数据与回归步骤](BASELINE.md)。原 PR 只参与可选的性能对照。实验目录留在 fork，提交上游时单独挑选实现和 lit 测试。
 
-## 1. 本地先跑基线
+## 当前 LV 原型
+
+通过循环提示检查后，在构造 PSE 前匹配同块的普通 load 和 store，允许中间计算目标 GEP。两臂都保留独立的读取，PHI 合并值，无条件写回。LV 自行决定是否需要运行时别名检查、向量宽度和交错因子。成本模型看到的是展开后的标量循环。拒绝向量化时仍保留分支，短循环性能需要单独评估。
+
+拆块使用 `SplitBlockAndInsertIfThenElse`、`DomTreeUpdater` 和 LoopInfo。SCEV 丢弃受影响循环及支配关系缓存，函数分析管理器刷新 LAA 和 DemandedBits。`LoopAccessInfoManager::clear()` 会保留部分旧结论。若已缓存 BFI，要更新原对象以保留 ORE 的引用，否则 VPlan 的块频率校验可能失败。见[预缓存回归](../../llvm/test/Transforms/LoopVectorize/X86/conditional-self-copy.ll)。
+
+用开启断言的 opt 测试，原 main 加原型的 LAA 和 LV 测试通过 1,448 项，工作树版本通过 1,738 项。原 main 的 16 组主机用例共 7,146 次调用通过，另测了保护页、实际进入向量路径和重叠缓冲区。x86-64-v3 的 C++ 三目表达式在普通 O3 下得到 VF 4、IC 4。
+
+## 1. 探查当前工作树
 
 在 Linux x86-64 仓库根目录运行。已有构建时直接把 bin 的实际路径传给脚本。只需 opt 即可检查 IR。同目录下有 llc 时另存汇编，有 clang 时再编译 [repro.cpp](repro.cpp) 中的三目运算和条件写对照。首次构建可用以下命令，链接并发按本机内存调整。
 
@@ -27,7 +35,7 @@ bash experiments/212787-value-phi/run.sh ../build-lv/bin
 | `select-late`、`value-phi-late` | 在相同短流水线中，两种输入的 LAA、掩码访存、标量尾部有何差别？ |
 | `clang-O3` | 真实 C++ 与手写 IR 是否一致？特别检查 select 在 GEP 内还是外。 |
 
-先前用 LLVM 19.1.7 的共享库实测，完整 O3 对两种 IR 均报间接依赖。短流水线对值 PHI 生成了掩码加载，标量尾部可折回指针选择。主线结果有待复测。短流水线直接提供预期的 LV 输入，只验证时机假设，不能代替完整插件实验。
+另见 [较新主线 2d8fc583 的探索性实测](RESULTS.md)。完整 O3 对两种 IR 均报间接依赖。短流水线对值 PHI 生成了掩码加载、向量尾循环和标量尾部。短流水线直接提供预期的 LV 输入，只验证这种 IR 形态的收益，不能代替完整插件实验。
 
 ## 2. 最小改动
 
@@ -50,7 +58,7 @@ join:
   store i64 %v, ptr %dst, align 8
 ```
 
-### 原型步骤
+### 早期插件方案（历史记录）
 
 1. 先写一个独立的新 Pass Manager 函数插件。通过 [registerVectorizerStartEPCallback](../../llvm/include/llvm/Passes/PassBuilder.h#L505) 注册，用 [默认流水线](../../llvm/lib/Passes/PassBuilderPipelines.cpp#L1521-L1556) 运行。这个扩展点与 LV 之间还有 LoopRotate、LoopDeletion 和 LoopDistribute 等工作。检查实际到达 LV 的 IR。
 2. 从 StoreInst 反向匹配同块相邻、普通、同宽 i64 的单用 LoadInst。首版仅处理最内层循环中的标量 i1 条件、循环不变基址和共同的单一单位步长索引。先支持 GEP(select)，随后补 select(GEP, GEP)。检查源元素类型、地址空间、索引和自写回地址一致。识别选择臂交换及条件取反。
