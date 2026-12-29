@@ -87,12 +87,14 @@
 #include "llvm/Analysis/CodeMetrics.h"
 #include "llvm/Analysis/CycleAnalysis.h"
 #include "llvm/Analysis/DemandedBits.h"
+#include "llvm/Analysis/DomTreeUpdater.h"
 #include "llvm/Analysis/GlobalsModRef.h"
 #include "llvm/Analysis/LoopAccessAnalysis.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/LoopIterator.h"
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
+#include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/ProfileSummaryInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
@@ -7380,7 +7382,97 @@ static void preparePlanForEpilogueVectorLoop(
                  EpilogueLoopStep, SE);
 }
 
-bool LoopVectorizePass::processLoop(Loop *L) {
+/// Turn a load through a selected pointer followed by a store back to one
+/// of the alternatives into two conditional loads and a PHI. This exposes
+/// both access patterns to LAA without speculating either load.
+static bool expandConditionalCopy(StoreInst &Store, Loop &L, DominatorTree &DT,
+                                  LoopInfo &LI) {
+  auto *Load = dyn_cast<LoadInst>(Store.getValueOperand());
+  if (!Load || !Load->isSimple() || !Store.isSimple() ||
+      Load->getParent() != Store.getParent())
+    return false;
+
+  // Match select(c, src, dst) or gep(select(c, in, out), idx) where
+  // dst = gep(out, idx). In either case reuse the exact store address.
+  Value *Dst = Store.getPointerOperand();
+  Value *Base = Dst;
+  Value *Ptr = Load->getPointerOperand();
+  auto *GEP = dyn_cast<GetElementPtrInst>(Ptr);
+  if (GEP) {
+    auto *DstGEP = dyn_cast<GetElementPtrInst>(Dst);
+    if (!DstGEP ||
+        GEP->getSourceElementType() != DstGEP->getSourceElementType() ||
+        !llvm::equal(GEP->indices(), DstGEP->indices()))
+      return false;
+    Base = DstGEP->getPointerOperand();
+  }
+  auto *Sel = dyn_cast<SelectInst>(GEP ? GEP->getPointerOperand() : Ptr);
+  if (!Sel || L.isLoopInvariant(Sel->getCondition()))
+    return false;
+  bool KeepIfTrue = Sel->getTrueValue() == Base;
+  bool KeepIfFalse = Sel->getFalseValue() == Base;
+  if (KeepIfTrue == KeepIfFalse)
+    return false;
+  Value *Src = KeepIfTrue ? Sel->getFalseValue() : Sel->getTrueValue();
+
+  // Clang may compute the destination GEP between the load and store.
+  // Its base and indices already dominate the load by construction.
+  if (Load->getNextNode() != &Store) {
+    if (!GEP || Load->getNextNode() != Dst || Store.getPrevNode() != Dst)
+      return false;
+    cast<Instruction>(Dst)->moveBefore(Load->getIterator());
+  }
+
+  // Unlike select, branching on an undef condition is undefined behavior.
+  Value *Cond = Sel->getCondition();
+  if (!isGuaranteedNotToBeUndefOrPoison(Cond))
+    Cond = IRBuilder<>(Load).CreateFreeze(Cond);
+  DomTreeUpdater DTU(DT, DomTreeUpdater::UpdateStrategy::Eager);
+  Instruction *Copy, *Keep;
+  BasicBlock *Head = Load->getParent();
+  MDNode *Weights = Sel->getMetadata(LLVMContext::MD_prof);
+  SplitBlockAndInsertIfThenElse(Cond, Load, &Copy, &Keep, Weights, &DTU, &LI);
+  if (Sel->getDebugLoc())
+    Head->getTerminator()->setDebugLoc(Sel->getDebugLoc());
+  if (KeepIfTrue)
+    std::swap(Copy, Keep);
+
+  if (GEP) {
+    auto *SrcGEP = GEP->clone();
+    SrcGEP->setOperand(0, Src);
+    SrcGEP->insertBefore(Copy->getIterator());
+    Src = SrcGEP;
+  }
+  auto *New = Load->clone();
+  New->setOperand(0, Src);
+  New->insertBefore(Copy->getIterator());
+  auto *Phi = PHINode::Create(Load->getType(), 2, "", Load->getIterator());
+  Phi->setDebugLoc(Load->getDebugLoc());
+  Load->replaceAllUsesWith(Phi);
+  Load->setOperand(0, Dst);
+  Load->moveBefore(Keep->getIterator());
+  Phi->addIncoming(New, Copy->getParent());
+  Phi->addIncoming(Load, Keep->getParent());
+  RecursivelyDeleteTriviallyDeadInstructions(Ptr);
+  return true;
+}
+
+static bool expandConditionalCopies(Loop &L, DominatorTree &DT, LoopInfo &LI) {
+  // Splitting blocks invalidates the loop's block iterators.
+  SmallVector<StoreInst *> Stores;
+  for (BasicBlock *BB : L.blocks())
+    for (Instruction &I : *BB)
+      if (auto *Store = dyn_cast<StoreInst>(&I))
+        if (isa<LoadInst>(Store->getValueOperand()))
+          Stores.push_back(Store);
+
+  bool Changed = false;
+  for (StoreInst *Store : Stores)
+    Changed |= expandConditionalCopy(*Store, L, DT, LI);
+  return Changed;
+}
+
+bool LoopVectorizePass::processLoop(Loop *L, FunctionAnalysisManager &AM) {
   const VectorizeOptions &Opts = getVectorizeOptions(*L);
   assert((Opts.enable_vplan_native_path || L->isInnermost()) &&
          "VPlan-native path is not enabled. Only process inner loops.");
@@ -7420,6 +7512,31 @@ bool LoopVectorizePass::processLoop(Loop *L) {
     return false;
   }
 
+  // Canonicalize before querying legality or building plans. The scalar loop
+  // stays in this form even if vectorization is rejected.
+  bool Changed = L->isInnermost() && expandConditionalCopies(*L, *DT, *LI);
+  if (Changed) {
+    SE->forgetTopmostLoop(L);
+    SE->forgetBlockAndLoopDispositions();
+
+    // LoopAccessInfoManager::clear() retains results without runtime checks,
+    // including negative results for the original pointer select.
+    AM.clearAnalysis<LoopAccessAnalysis>(*F);
+    LAIs = &AM.getResult<LoopAccessAnalysis>(*F);
+    AM.clearAnalysis<DemandedBitsAnalysis>(*F);
+    DB = &AM.getResult<DemandedBitsAnalysis>(*F);
+
+    // The old block's outgoing edges now belong to the join. Recompute any
+    // cached frequencies in place since the remark emitter may reference BFI.
+    if (AM.getCachedResult<CycleAnalysis>(*F))
+      AM.clearAnalysis<CycleAnalysis>(*F);
+    if (AM.getCachedResult<PostDominatorTreeAnalysis>(*F))
+      AM.clearAnalysis<PostDominatorTreeAnalysis>(*F);
+    if (AM.getCachedResult<BranchProbabilityAnalysis>(*F))
+      AM.clearAnalysis<BranchProbabilityAnalysis>(*F);
+    if (auto *BFI = AM.getCachedResult<BlockFrequencyAnalysis>(*F))
+      *BFI = BlockFrequencyAnalysis().run(*F, AM);
+  }
   PredicatedScalarEvolution PSE(*SE, *L);
 
   // Query this against the original loop and save it here because the profile
@@ -7438,7 +7555,7 @@ bool LoopVectorizePass::processLoop(Loop *L) {
   if (!LVL.canVectorize(Opts.enable_vplan_native_path)) {
     LLVM_DEBUG(dbgs() << "LV: Not vectorizing: Cannot prove legality.\n");
     Hints.emitRemarkWithHints();
-    return false;
+    return Changed;
   }
 
   bool IsInnerLoop = L->isInnermost();
@@ -7446,7 +7563,7 @@ bool LoopVectorizePass::processLoop(Loop *L) {
   // Outer loops require a computable trip count.
   if (!IsInnerLoop && isa<SCEVCouldNotCompute>(PSE.getBackedgeTakenCount())) {
     LLVM_DEBUG(dbgs() << "LV: cannot compute the outer-loop trip count\n");
-    return false;
+    return Changed;
   }
 
   if (LVL.hasUncountableEarlyExit()) {
@@ -7454,7 +7571,7 @@ bool LoopVectorizePass::processLoop(Loop *L) {
       reportVectorizationFailure("Auto-vectorization of loops with uncountable "
                                  "early exit is not enabled",
                                  "UncountableEarlyExitLoopsDisabled", ORE, L);
-      return false;
+      return Changed;
     }
     if (LVL.hasUncountableExitWithSideEffects() &&
         !Opts.enable_early_exit_vectorization_with_side_effects) {
@@ -7462,7 +7579,7 @@ bool LoopVectorizePass::processLoop(Loop *L) {
                                  "early exit and side effects is not enabled",
                                  "UncountableEarlyExitSideEffectLoopsDisabled",
                                  ORE, L);
-      return false;
+      return Changed;
     }
   }
 
@@ -7490,7 +7607,7 @@ bool LoopVectorizePass::processLoop(Loop *L) {
       reportVectorizationFailure("Auto-vectorization of early exit loops "
                                  "requiring a scalar epilogue is unsupported",
                                  "UncountableEarlyExitUnsupported", ORE, L);
-      return false;
+      return Changed;
     }
   }
 
@@ -7539,7 +7656,7 @@ bool LoopVectorizePass::processLoop(Loop *L) {
         "loop not vectorized due to NoImplicitFloat attribute",
         "NoImplicitFloat", ORE, L);
     Hints.emitRemarkWithHints();
-    return false;
+    return Changed;
   }
 
   // Check if the target supports potentially unsafe FP vectorization.
@@ -7552,7 +7669,7 @@ bool LoopVectorizePass::processLoop(Loop *L) {
         "Potentially unsafe FP op prevents vectorization",
         "loop not vectorized due to unsafe FP support.", "UnsafeFP", ORE, L);
     Hints.emitRemarkWithHints();
-    return false;
+    return Changed;
   }
 
   // If the flag is set, use that instead and override the TTI behaviour.
@@ -7570,7 +7687,7 @@ bool LoopVectorizePass::processLoop(Loop *L) {
     LLVM_DEBUG(dbgs() << "LV: loop not vectorized: cannot prove it is safe to "
                          "reorder floating-point operations\n");
     Hints.emitRemarkWithHints();
-    return false;
+    return Changed;
   }
 
   // Use the cost model.
@@ -7601,7 +7718,7 @@ bool LoopVectorizePass::processLoop(Loop *L) {
   // For VPlan build stress testing of outer loops, bail after plan
   // construction.
   if (!IsInnerLoop && Opts.vplan_build_outerloop_stress_test)
-    return false;
+    return Changed;
 
   if (IsInnerLoop && ORE->allowExtraAnalysis(LV_NAME))
     LVP.emitInvalidCostRemarks(ORE);
@@ -7634,7 +7751,7 @@ bool LoopVectorizePass::processLoop(Loop *L) {
             "runtime checks are known to fail, so we will never enter the "
             "vector loop",
             "RuntimeChecksNeverEnterVectorLoop", ORE, L);
-        return false;
+        return Changed;
       }
     }
 
@@ -7657,7 +7774,7 @@ bool LoopVectorizePass::processLoop(Loop *L) {
       });
       LLVM_DEBUG(dbgs() << "LV: Too many memory checks needed.\n");
       Hints.emitRemarkWithHints();
-      return false;
+      return Changed;
     }
   }
 
@@ -7773,7 +7890,7 @@ bool LoopVectorizePass::processLoop(Loop *L) {
                                       L->getStartLoc(), L->getHeader())
              << IntDiagMsg.second;
     });
-    return false;
+    return Changed;
   }
 
   if (!VectorizeLoop && InterleaveLoop) {
@@ -7919,7 +8036,8 @@ bool LoopVectorizePass::processLoop(Loop *L) {
   return true;
 }
 
-LoopVectorizeResult LoopVectorizePass::runImpl(Function &F) {
+LoopVectorizeResult LoopVectorizePass::runImpl(Function &F,
+                                               FunctionAnalysisManager &AM) {
   CFGChanged = false;
 
   // Don't attempt if
@@ -7964,7 +8082,7 @@ LoopVectorizeResult LoopVectorizePass::runImpl(Function &F) {
     // transform.
     Changed |= formLCSSARecursively(*L, *DT, LI, SE);
 
-    Changed |= CFGChanged |= processLoop(L);
+    Changed |= CFGChanged |= processLoop(L, AM);
 
     if (Changed) {
       LAIs->clear();
@@ -8021,7 +8139,7 @@ PreservedAnalyses LoopVectorizePass::run(Function &F,
     ClearStaleCycleInfo();
     return AM.getResult<BranchProbabilityAnalysis>(F);
   };
-  LoopVectorizeResult Result = runImpl(F);
+  LoopVectorizeResult Result = runImpl(F, AM);
   if (!Result.MadeAnyChange)
     return PreservedAnalyses::all();
   PreservedAnalyses PA;

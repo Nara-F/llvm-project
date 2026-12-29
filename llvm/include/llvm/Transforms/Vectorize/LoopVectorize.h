@@ -159,10 +159,10 @@ public:
   printPipeline(raw_ostream &OS,
                 function_ref<StringRef(StringRef)> MapClassName2PassName);
 
-  // Shim for old PM.
-  LLVM_ABI LoopVectorizeResult runImpl(Function &F);
+  LLVM_ABI LoopVectorizeResult runImpl(Function &F,
+                                       FunctionAnalysisManager &AM);
 
-  LLVM_ABI bool processLoop(Loop *L);
+  LLVM_ABI bool processLoop(Loop *L, FunctionAnalysisManager &AM);
 };
 
 /// A marker analysis to determine if extra passes should be run after loop
